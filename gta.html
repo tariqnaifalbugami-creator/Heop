@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>GTA VI — VICE PIXEL 3D</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    background:#12071f; color:#fff; font-family:monospace;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:10px; overflow:hidden;
+  }
+  #title { font-size:16px; font-weight:bold; color:#ff7ad9; text-shadow:2px 2px 0 #3a1440, 0 0 14px #ff4ad0; letter-spacing:2px; }
+  #title span { color:#4adfff; text-shadow:2px 2px 0 #0a3a44, 0 0 14px #4adfff; }
+  #wrap {
+    position:relative; image-rendering:pixelated;
+    box-shadow:0 0 40px rgba(255,74,208,.3), 0 0 120px rgba(74,223,255,.15);
+    border:4px solid #3a2a5a;
+  }
+  canvas { display:block; image-rendering:pixelated; touch-action:none; }
+  #hud-tip { font-size:9px; color:#9a8ab5; text-align:center; line-height:1.7; padding:0 8px; }
+</style>
+</head>
+<body>
+  <div id="title">GTA <span>VI</span> — VICE PIXEL <span>3D</span></div>
+  <div id="wrap"><canvas id="game" width="320" height="240"></canvas></div>
+  <div id="hud-tip">
+    WASD/ARROWS: MOVE / DRIVE &nbsp; E: ENTER-EXIT CAR &nbsp; SPACE: START<br>
+    STEAL CARS · GRAB CASH · LOSE THE HEAT · MOBILE: LEFT STICK + A BUTTON
+  </div>
+
+<script>
+(() => {
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const W = cv.width, H = cv.height;
+const WW = 960, WH = 720;
+const TILE = 120, ROADW = 36, SIDE = 8;
+const NKX = 8, NKY = 6;
+
+const F = 280;
+const NEAR = 6;
+
+const ST = { MENU:0, PLAY:1, DEAD:2 };
+let state = ST.MENU, time = 0, shake = 0;
+let cash = 0, best = Number(localStorage.getItem('gtaBest') || 0);
+let wanted = 0, wantedHeat = 0, sirenFlip = false;
+
+/* ---------- helpers ---------- */
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const norm = a => { while(a > Math.PI) a -= Math.PI*2; while(a < -Math.PI) a += Math.PI*2; return a; };
+const lerpAng = (a,b,t) => a + norm(b-a)*t;
+const isRoad = (x,z) => (x >= 0 && z >= 0 && x < WW && z < WH) && ((x % TILE) < ROADW || (z % TILE) < ROADW);
+function passable(x,z){
+  if(x < 4 || z < 4 || x > WW-4 || z > WH-4) return false;
+  if(isRoad(x,z)) return true;
+  return isRoad(x+SIDE,z) || isRoad(x-SIDE,z) || isRoad(x,z+SIDE) || isRoad(x,z-SIDE);
+}
+function carHitsBuilding(x,z,angle){
+  const cs = Math.cos(angle), sn = Math.sin(angle);
+  for(const [ox,oz] of [[9,0],[-9,0],[0,5],[0,-5],[9,5],[9,-5],[-9,5],[-9,-5]]){
+    if(!passable(x + ox*cs - oz*sn, z + ox*sn + oz*cs)) return true;
+  }
+  return false;
+}
+function randPassable(cx, cz, minD, maxD){
+  for(let i=0;i<50;i++){
+    const x = 10 + Math.random()*(WW-20), z = 10 + Math.random()*(WH-20);
+    const d = Math.hypot(x-cx, z-cz);
+    if(d >= minD && d <= maxD && passable(x,z)) return {x,z};
+  }
+  return { x: clamp(cx+200, 10, WW-10), z: clamp(cz, 10, WH-10) };
+}
+const nodeKX = k => k*TILE + ROADW/2;
+const nodeMZ = m => m*TILE + ROADW/2;
+const hash2 = (k,m) => ((k*73856093) ^ (m*19349663)) >>> 0;
+
+/* ---------- color utils ---------- */
+function hexRGB(h){ return [parseInt(h.slice(1,3),16), parseInt(h.slice(3,5),16), parseInt(h.slice(5,7),16)]; }
+function shade(hex, mul, fogT){
+  const [r,g,b] = hexRGB(hex);
+  const fr=42, fg=24, fb=64;
+  const m = mul;
+  const rr = clamp(r*m, 0, 255), gg = clamp(g*m, 0, 255), bb = clamp(b*m, 0, 255);
+  const R = (rr*(1-fogT) + fr*fogT)|0, G = (gg*(1-fogT) + fg*fogT)|0, B = (bb*(1-fogT) + fb*fogT)|0;
+  return 'rgb(' + R + ',' + G + ',' + B + ')';
+}
+const LIGHT = (() => { const l=[-0.45,0.8,-0.35]; const n=Math.hypot(...l); return l.map(v=>v/n); })();
+
+/* ---------- 3D camera ---------- */
+const cam = { x:480, z:600, y:30, yaw:Math.PI, pitch:0.30 };
+let camSY = Math.sin(cam.yaw), camCY = Math.cos(cam.yaw), camSP = Math.sin(cam.pitch), camCP = Math.cos(cam.pitch);
+function camPrep(){
+  camSY = Math.sin(cam.yaw); camCY = Math.cos(cam.yaw);
+  camSP = Math.sin(cam.pitch); camCP = Math.cos(cam.pitch);
+}
+function toCam(x,y,z, out){
+  const rx = x - cam.x, ry = y - cam.y, rz = z - cam.z;
+  const xc = rx*camSY - rz*camCY;
+  const zc = rx*camCY + rz*camSY;
+  out.x = xc;
+  out.y = zc*camSP + ry*camCP;
+  out.z = zc*camCP - ry*camSP;
+  return out;
+}
+const _pp = {x:0,y:0,z:0};
+function project(c){
+  return { x: W/2 + F*c.x/c.z, y: H/2 - F*c.y/c.z };
+}
+function clipNear(poly){
+  const out = [];
+  for(let i=0;i<poly.length;i++){
+    const a = poly[i], b = poly[(i+1)%poly.length];
+    const ain = a.z >= NEAR, bin = b.z >= NEAR;
+    if(ain) out.push(a);
+    if(ain !== bin){
+      const t = (NEAR - a.z) / (b.z - a.z);
+      out.push({ x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t, z:NEAR });
+    }
+  }
+  return out;
+}
+function drawWorldPoly(pts, color){
+  const clipped = clipNear(pts);
+  if(clipped.length < 3) return;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for(let i=0;i<clipped.length;i++){
+    const s = project(clipped[i]);
+    if(i===0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+const _tmpPts = [];
+
+/* box: center (cx,cz), yaw, half-length a (heading), half-width b, y0..y1 */
+function pushBox(list, cx, cz, yaw, ha, hb, y0, y1, col, neon){
+  const ca = Math.cos(yaw), sa = Math.sin(yaw);
+  const P = (lx,lz,y) => ({ x: cx + lx*ca - lz*sa, y, z: cz + lx*sa + lz*ca });
+  const v = [
+    P(-ha,-hb,y0), P(ha,-hb,y0), P(ha,hb,y0), P(-ha,hb,y0),
+    P(-ha,-hb,y1), P(ha,-hb,y1), P(ha,hb,y1), P(-ha,hb,y1)
+  ];
+  const faces = [
+    { idx:[4,5,6,7], n:[0,1,0] },
+    { idx:[1,2,6,5], n:[ca,0,sa] },
+    { idx:[3,0,4,7], n:[-ca,0,-sa] },
+    { idx:[2,3,7,6], n:[-sa,0,ca] },
+    { idx:[0,1,5,4], n:[sa,0,-ca] }
+  ];
+  const dx = cx - cam.x, dz = cz - cam.z;
+  const dist = Math.hypot(dx, dz);
+  const fogT = clamp(dist/650, 0, .82);
+  for(const f of faces){
+    const mx = (v[f.idx[0]].x + v[f.idx[2]].x)/2;
+    const mz = (v[f.idx[0]].z + v[f.idx[2]].z)/2;
+    const my = (v[f.idx[0]].y + v[f.idx[2]].y)/2;
+    const vx2 = mx - cam.x, vy2 = my - cam.y, vz2 = mz - cam.z;
+    if(f.n[0]*vx2 + f.n[1]*vy2 + f.n[2]*vz2 >= 0) continue;
+    const ndl = Math.max(0, f.n[0]*LIGHT[0] + f.n[1]*LIGHT[1] + f.n[2]*LIGHT[2]);
+    const mul = 0.55 + 0.5*ndl;
+    list.push({ d: dist, draw: () => {
+      _tmpPts.length = 0;
+      for(const i of f.idx){ toCam(v[i].x, v[i].y, v[i].z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+      drawWorldPoly(_tmpPts, shade(col, mul, fogT));
+    }});
+  }
+  if(neon){
+    list.push({ d: dist, draw: () => {
+      _tmpPts.length = 0;
+      for(const i of [4,5,6,7]){ toCam(v[i].x, v[i].y+0.3, v[i].z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+      const clipped = clipNear(_tmpPts);
+      if(clipped.length < 3) return;
+      ctx.strokeStyle = shade(neon, 1, fogT);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for(let i=0;i<clipped.length;i++){
+        const s = project(clipped[i]);
+        if(i===0) ctx.moveTo(s.x,s.y); else ctx.lineTo(s.x,s.y);
+      }
+      ctx.closePath(); ctx.stroke();
+    }});
+  }
+}
+
+/* ---------- audio ---------- */
+let AC = null;
+function beep(freq, dur, type='square', vol=0.05, slide=0){
+  try{
+    if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.value=freq;
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,freq+slide), AC.currentTime+dur);
+    g.gain.setValueAtTime(vol, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+
+/* ---------- input ---------- */
+const keys = {};
+const touchKeys = { x:0, y:0 };
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if((state===ST.MENU || state===ST.DEAD) && (e.key===' '||e.key==='Enter')) start();
+  if(e.key.toLowerCase()==='e' && state===ST.PLAY) tryEnterExit();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+function inputVec(){
+  let x=0, y=0;
+  if(keys['arrowleft']||keys['a']) x-=1;
+  if(keys['arrowright']||keys['d']) x+=1;
+  if(keys['arrowup']||keys['w']) y-=1;
+  if(keys['arrowdown']||keys['s']) y+=1;
+  x += touchKeys.x; y += touchKeys.y;
+  const l = Math.hypot(x,y);
+  if(l > 1){ x/=l; y/=l; }
+  return {x,y};
+}
+
+/* ---------- touch UI ---------- */
+const touchMap = new Map();
+let showTouch = false;
+const touchUI = {
+  joy: { cx:56, cy:H-52, r:30, id:null, kx:56, ky:H-52 },
+  btns: [
+    { id:'action', x:W-32, y:H-52, r:18, label:'A', col:'#ff7ad9' }
+  ]
+};
+function canvasPos(t){
+  const r = cv.getBoundingClientRect();
+  return { x:(t.clientX-r.left)*W/r.width, y:(t.clientY-r.top)*H/r.height };
+}
+function btnAt(p){ return touchUI.btns.find(b => Math.hypot(p.x-b.x, p.y-b.y) <= b.r+8); }
+cv.addEventListener('touchstart', e => {
+  e.preventDefault(); showTouch = true;
+  if(state !== ST.PLAY){ start(); return; }
+  [...e.changedTouches].forEach(t => {
+    const p = canvasPos(t), b = btnAt(p);
+    if(b){ touchMap.set(t.identifier, b.id); if(b.id==='action') tryEnterExit(); }
+    else if(p.x < W/2 && touchUI.joy.id === null){ touchUI.joy.id = t.identifier; }
+  });
+}, {passive:false});
+cv.addEventListener('touchmove', e => {
+  e.preventDefault();
+  [...e.changedTouches].forEach(t => {
+    if(t.identifier === touchUI.joy.id){
+      const p = canvasPos(t), j = touchUI.joy;
+      const dx = p.x-j.cx, dy = p.y-j.cy, len = Math.hypot(dx,dy);
+      const m = Math.min(len, j.r);
+      j.kx = j.cx + (len ? dx/len*m : 0); j.ky = j.cy + (len ? dy/len*m : 0);
+      touchKeys.x = (len > 6) ? dx/len : 0;
+      touchKeys.y = (len > 6) ? dy/len : 0;
+    }
+  });
+}, {passive:false});
+function endTouch(e){
+  e.preventDefault();
+  [...e.changedTouches].forEach(t => {
+    touchMap.delete(t.identifier);
+    if(t.identifier === touchUI.joy.id){
+      touchUI.joy.id = null; touchKeys.x = 0; touchKeys.y = 0;
+      touchUI.joy.kx = touchUI.joy.cx; touchUI.joy.ky = touchUI.joy.cy;
+    }
+  });
+}
+cv.addEventListener('touchend', endTouch, {passive:false});
+cv.addEventListener('touchcancel', endTouch, {passive:false});
+
+/* ---------- game state ---------- */
+const CAR_COLORS = ['#e05555','#55aee0','#e0c355','#67d977','#c86ee0','#e08a4a','#d9d9e0'];
+const BLD_COLORS = ['#5a3a6a','#3a4a6a','#6a3a4a','#3a6a5a','#6a5a3a'];
+const NEONS = ['#ff4ad0','#4adfff','#ffe94a','#7aff6a'];
+const player = { x:521, z:300, angle:-Math.PI/2, hp:100, inv:0, inCar:null, anim:0 };
+let cars = [], peds = [], pickups = [], particles = [], texts = [];
+let pedTimer = 0, cashTimer = 0;
+
+function crime(n){ wanted = Math.min(5, wanted + n); wantedHeat = 600; }
+function addText(x,z,str,col){ texts.push({x, z, y:8, str, col, life:60}); }
+function burst(x,y,z,col,n=10,spd=3){
+  for(let i=0;i<n;i++){
+    const a = Math.random()*Math.PI*2, s = Math.random()*spd+.5;
+    particles.push({x, y, z, vx:Math.cos(a)*s, vy:Math.random()*2+.5, vz:Math.sin(a)*s, col, life:20+Math.random()*25, size:.8+Math.random()*1.2});
+  }
+}
+
+function makeTraffic(k,m,di){
+  const D = [[1,0],[0,1],[-1,0],[0,-1]];
+  const d = D[di];
+  const fx = nodeKX(k), fz = nodeMZ(m);
+  const perp = [-d[1], d[0]];
+  return {
+    type:'traffic',
+    x:fx + perp[0]*8 + d[0]*30, z:fz + perp[1]*8 + d[1]*30,
+    fx, fz, tk:k+d[0], tm:m+d[1], di,
+    angle:Math.atan2(d[1],d[0]), speed:1,
+    color:CAR_COLORS[(Math.random()*CAR_COLORS.length)|0],
+    hp:30, maxHp:30, hurt:0
+  };
+}
+function spawnCop(){
+  const p = randPassable(player.x, player.z, 280, 480);
+  cars.push({
+    type:'cop', x:p.x, z:p.z, angle:Math.atan2(player.z-p.z, player.x-p.x),
+    speed:2, color:'#f0f0f5', hp:50, maxHp:50, hurt:0
+  });
+}
+function spawnPed(){
+  const p = randPassable(player.x, player.z, 120, 380);
+  const cols = ['#e0b48a','#8ae0c3','#c9a0e0','#e0e0a0','#a0b8e0'];
+  peds.push({ x:p.x, z:p.z, dx:0, dz:0, speed:.4, color:cols[(Math.random()*cols.length)|0], dead:0, respawn:0 });
+}
+function spawnCash(){
+  const p = randPassable(player.x, player.z, 80, 420);
+  pickups.push({ x:p.x, z:p.z, bob:Math.random()*6 });
+}
+
+function start(){
+  state = ST.PLAY;
+  cash = 0; wanted = 0; wantedHeat = 0; time = 0; shake = 0;
+  player.x = 521; player.z = 300; player.hp = 100; player.inv = 0; player.inCar = null; player.angle = -Math.PI/2;
+  cam.yaw = player.angle + Math.PI;
+  cars = []; peds = []; pickups = []; particles = []; texts = [];
+  const D = [[1,0],[0,1],[-1,0],[0,-1]];
+  for(let i=0;i<8;i++){
+    const k = (Math.random()*NKX)|0, m = (Math.random()*NKY)|0, di = (Math.random()*4)|0;
+    const tk = k + D[di][0], tm = m + D[di][1];
+    if(tk>=0 && tk<NKX && tm>=0 && tm<NKY) cars.push(makeTraffic(k,m,di));
+  }
+  for(let i=0;i<12;i++) spawnPed();
+  for(let i=0;i<5;i++) spawnCash();
+  beep(440,.1,'square',.05,220); setTimeout(()=>beep(660,.15,'square',.05,220),100);
+}
+
+function tryEnterExit(){
+  if(player.inv > 0) return;
+  if(player.inCar){
+    const c = player.inCar;
+    const ex = c.x + Math.cos(c.angle + Math.PI/2)*16;
+    const ez = c.z + Math.sin(c.angle + Math.PI/2)*16;
+    if(passable(ex,ez)){
+      player.x = ex; player.z = ez;
+      player.inCar = null; c.speed = 0;
+      c.type = 'parked';
+      cars.push(c);
+      beep(220,.08,'square',.04);
+    }
+    return;
+  }
+  let nearest = null, nd = 30;
+  cars.forEach(c => {
+    const d = Math.hypot(c.x-player.x, c.z-player.z);
+    if(d < nd){ nd = d; nearest = c; }
+  });
+  if(nearest){
+    cars.splice(cars.indexOf(nearest), 1);
+    if(nearest.type === 'traffic'){ crime(1); addText(nearest.x, nearest.z, 'CAR JACKED! +1 STAR', '#ff9a4a'); }
+    if(nearest.type === 'cop'){ crime(2); addText(nearest.x, nearest.z, 'COP CAR! +2 STARS', '#ff4a4a'); }
+    nearest.type = 'playercar';
+    player.inCar = nearest;
+    beep(500,.1,'square',.05,200);
+  }
+}
+
+function damagePlayer(n){
+  if(player.inv > 0) return;
+  player.hp -= n; player.inv = 50; shake = 5;
+  beep(150,.2,'sawtooth',.07,-80);
+  burst(player.x, 3, player.z, '#ff3355', 10, 3);
+  if(player.hp <= 0) die();
+}
+function die(){
+  state = ST.DEAD;
+  if(cash > best){ best = cash; localStorage.setItem('gtaBest', best); }
+  shake = 10;
+  burst(player.inCar ? player.inCar.x : player.x, 4, player.inCar ? player.inCar.z : player.z, '#ff8800', 30, 4);
+  beep(220,.6,'sawtooth',.08,-160);
+}
+
+/* ---------- update ---------- */
+function update(){
+  time++;
+  if(state !== ST.PLAY){
+    particles.forEach(p => { p.x+=p.vx; p.y+=p.vy; p.z+=p.vz; p.vy-=.12; p.life--; });
+    particles = particles.filter(p => p.life > 0);
+    return;
+  }
+
+  const iv = inputVec();
+
+  if(wantedHeat > 0){ wantedHeat--; }
+  else if(wanted > 0){ wanted--; wantedHeat = 600; }
+  if(player.inv > 0) player.inv--;
+
+  if(player.inCar){
+    const c = player.inCar;
+    const throttle = -iv.y, steer = iv.x;
+    c.speed += throttle * 0.12;
+    c.speed *= 0.965;
+    c.speed = clamp(c.speed, -1.2, 2.8);
+    if(Math.abs(steer) > 0.08 && Math.abs(c.speed) > 0.2){
+      c.angle += steer * 0.055 * Math.min(1, Math.abs(c.speed)) * (c.speed < 0 ? -1 : 1);
+    }
+    const nx = c.x + Math.cos(c.angle)*c.speed, nz = c.z + Math.sin(c.angle)*c.speed;
+    if(carHitsBuilding(nx, nz, c.angle)){
+      if(Math.abs(c.speed) > 1.3){ c.hp -= 8; shake = 4; burst(nx, 3, nz, '#ffcc44', 8, 3); beep(120,.15,'sawtooth',.06); }
+      c.speed *= -0.3;
+    } else { c.x = nx; c.z = nz; }
+    c.x = clamp(c.x, 10, WW-10); c.z = clamp(c.z, 10, WH-10);
+    if(c.hp <= 0) die();
+  } else {
+    const spd = 1.3;
+    const fw = { x:Math.cos(cam.yaw), z:Math.sin(cam.yaw) };
+    const rt = { x:Math.sin(cam.yaw), z:-Math.cos(cam.yaw) };
+    let mx = fw.x*(-iv.y) + rt.x*iv.x;
+    let mz = fw.z*(-iv.y) + rt.z*iv.x;
+    const ml = Math.hypot(mx,mz);
+    if(ml > 0.01){
+      mx = mx/ml*spd*Math.min(1,ml); mz = mz/ml*spd*Math.min(1,ml);
+      player.angle = Math.atan2(mz, mx);
+      player.anim += .25;
+      if(!passable(player.x+mx, player.z)) mx = 0;
+      if(!passable(player.x+mx, player.z+mz)) mz = 0;
+      player.x += mx; player.z += mz;
+    }
+    player.x = clamp(player.x, 10, WW-10); player.z = clamp(player.z, 10, WH-10);
+  }
+
+  const D = [[1,0],[0,1],[-1,0],[0,-1]];
+  cars.forEach(c => {
+    if(c.type === 'traffic'){
+      const tx = nodeKX(c.tk) + (-D[c.di][1])*8;
+      const tz = nodeMZ(c.tm) + (D[c.di][0])*8;
+      const dx = tx - c.x, dz = tz - c.z, d = Math.hypot(dx,dz);
+      if(d < 6){
+        c.fx = nodeKX(c.tk); c.fz = nodeMZ(c.tm);
+        const k = c.tk, m = c.tm;
+        const opts = [];
+        for(let i=0;i<4;i++){
+          if(i === (c.di+2)%4) continue;
+          const nk = k + D[i][0], nm = m + D[i][1];
+          if(nk >= 0 && nk < NKX && nm >= 0 && nm < NKY) opts.push(i);
+        }
+        let nd;
+        if(opts.includes(c.di) && Math.random() < .6) nd = c.di;
+        else if(opts.length) nd = opts[(Math.random()*opts.length)|0];
+        else nd = (c.di+2)%4;
+        c.di = nd; c.tk = k + D[nd][0]; c.tm = m + D[nd][1];
+      } else {
+        let sp = c.speed;
+        for(const o of cars){
+          if(o === c || o.type === 'parked') continue;
+          const od = Math.hypot(o.x-c.x, o.z-c.z);
+          if(od < 26){
+            const ahead = ((o.x-c.x)*dx + (o.z-c.z)*dz) / ((d*od) || 1);
+            if(ahead > .7){ sp = 0; break; }
+          }
+        }
+        c.x += dx/d*sp; c.z += dz/d*sp;
+        c.angle = lerpAng(c.angle, Math.atan2(dz,dx), .2);
+      }
+    }
+    if(c.type === 'cop'){
+      const tx = player.inCar ? player.inCar.x : player.x;
+      const tz = player.inCar ? player.inCar.z : player.z;
+      const ta = Math.atan2(tz-c.z, tx-c.x);
+      c.angle += clamp(norm(ta - c.angle), -.05, .05);
+      c.speed = Math.min(2.3, c.speed + .04);
+      const nx = c.x + Math.cos(c.angle)*c.speed, nz = c.z + Math.sin(c.angle)*c.speed;
+      if(carHitsBuilding(nx, nz, c.angle)){ c.speed *= -.3; }
+      else { c.x = nx; c.z = nz; }
+      const pd = Math.hypot(tx-c.x, tz-c.z);
+      if(pd < 15){
+        if(player.inCar){
+          player.inCar.hp -= 3; c.hp -= 3; shake = 5;
+          burst((c.x+tx)/2, 3, (c.z+tz)/2, '#ffcc44', 8, 3);
+          beep(110,.15,'sawtooth',.06);
+          const a2 = Math.atan2(c.z-tz, c.x-tx);
+          c.x += Math.cos(a2)*10; c.z += Math.sin(a2)*10;
+        } else {
+          damagePlayer(10);
+          const a2 = Math.atan2(player.z-c.z, player.x-c.x);
+          player.x += Math.cos(a2)*14; player.z += Math.sin(a2)*14;
+        }
+        if(c.hp <= 0){ burst(c.x, 4, c.z, '#ff8800', 20, 4); c.dead = true; }
+      }
+    }
+  });
+
+  for(let i=0;i<cars.length;i++){
+    const a = cars[i];
+    if(a.dead) continue;
+    for(let j=i+1;j<cars.length;j++){
+      const b = cars[j];
+      if(b.dead) continue;
+      const dx = b.x-a.x, dz = b.z-a.z, d = Math.hypot(dx,dz);
+      if(d < 16 && d > 0){
+        const push = (16-d)/2;
+        const ux = dx/d, uz = dz/d;
+        a.x -= ux*push; a.z -= uz*push;
+        b.x += ux*push; b.z += uz*push;
+        const pc = player.inCar;
+        const playerInvolved = (a === pc || b === pc);
+        if(playerInvolved){
+          const rel = Math.abs(pc ? pc.speed : 1);
+          if(rel > 1.2){
+            if(pc) pc.hp -= 3;
+            const other = (a === pc) ? b : a;
+            other.hp -= 4; other.hurt = 8;
+            burst((a.x+b.x)/2, 3, (a.z+b.z)/2, '#ffcc44', 8, 3);
+            beep(120,.12,'sawtooth',.05); shake = 3;
+            if(other.type === 'cop') crime(1);
+            else if(other.type === 'traffic' && wanted === 0) crime(1);
+          }
+        }
+      }
+    }
+  }
+
+  if(player.inCar){
+    const c = player.inCar;
+    if(Math.abs(c.speed) > .8){
+      peds.forEach(p => {
+        if(p.dead) return;
+        if(Math.hypot(p.x-c.x, p.z-c.z) < 10){
+          p.dead = 1; p.respawn = 300;
+          crime(1);
+          addText(p.x, p.z, '+1 STAR', '#ff4a4a');
+          burst(p.x, 3, p.z, '#ff3355', 12, 3);
+          beep(100,.25,'sawtooth',.07);
+        }
+      });
+    }
+  }
+  if(!player.inCar){
+    cars.forEach(c => {
+      if(c.type !== 'cop' || c.dead) return;
+      if(Math.hypot(c.x-player.x, c.z-player.z) < 12) damagePlayer(8);
+    });
+  }
+
+  peds.forEach(p => {
+    if(p.dead){ p.respawn--; if(p.respawn <= 0){ const np = randPassable(player.x, player.z, 200, 400); p.x=np.x; p.z=np.z; p.dead=0; } return; }
+    const threat = player.inCar && Math.abs(player.inCar.speed) > 1.2 && Math.hypot(p.x-player.inCar.x, p.z-player.inCar.z) < 70;
+    if(threat){
+      const a = Math.atan2(p.z-player.inCar.z, p.x-player.inCar.x);
+      p.dx = Math.cos(a); p.dz = Math.sin(a);
+    } else if(Math.random() < .02){
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+      const d = dirs[(Math.random()*4)|0];
+      p.dx = d[0]; p.dz = d[1];
+    }
+    const sp = threat ? 1.2 : p.speed;
+    const nx = p.x + p.dx*sp, nz = p.z + p.dz*sp;
+    if(passable(nx, nz)){ p.x = nx; p.z = nz; }
+    else { p.dx = 0; p.dz = 0; }
+  });
+
+  if(wanted > 0){
+    const copCount = cars.filter(c => c.type === 'cop' && !c.dead).length;
+    if(copCount < wanted && time % 70 === 0) spawnCop();
+    if(time % 45 === 0){ sirenFlip = !sirenFlip; beep(sirenFlip ? 660 : 520, .18, 'square', .03); }
+  } else {
+    cars.forEach(c => { if(c.type === 'cop') c.dead = true; });
+  }
+
+  cashTimer++;
+  if(pickups.length < 5 && cashTimer % 240 === 0) spawnCash();
+  pickups.forEach(pk => {
+    pk.bob += .1;
+    const px = player.inCar ? player.inCar.x : player.x;
+    const pz = player.inCar ? player.inCar.z : player.z;
+    if(Math.hypot(pk.x-px, pk.z-pz) < 14){
+      pk.taken = true; cash += 100;
+      addText(pk.x, pk.z, '+$100', '#67d977');
+      burst(pk.x, 3, pk.z, '#67d977', 10, 2);
+      beep(880,.07,'square',.05); setTimeout(()=>beep(1180,.09,'square',.05),70);
+    }
+  });
+  pickups = pickups.filter(p => !p.taken);
+
+  cars.forEach(c => {
+    if(c.type === 'traffic' && Math.hypot(c.x-player.x, c.z-player.z) > 620){
+      const k = (Math.random()*NKX)|0, m = (Math.random()*NKY)|0, di = (Math.random()*4)|0;
+      const nk = k + D[di][0], nm = m + D[di][1];
+      if(nk >= 0 && nk < NKX && nm >= 0 && nm < NKY){
+        const t = makeTraffic(k, m, di);
+        if(Math.hypot(t.x-player.x, t.z-player.z) > 250){
+          c.x = t.x; c.z = t.z; c.fx=t.fx; c.fz=t.fz; c.tk=nk; c.tm=nm; c.di=di;
+          c.angle = t.angle;
+        }
+      }
+    }
+    if(c.hurt > 0) c.hurt--;
+    if(c.hp <= 0 && c.type !== 'cop'){
+      c.dead = true;
+      burst(c.x, 4, c.z, '#ff8800', 22, 4);
+      burst(c.x, 4, c.z, '#555555', 12, 3);
+      beep(90,.4,'sawtooth',.07,-50);
+      if(c.type === 'traffic') crime(1);
+    }
+  });
+
+  particles.forEach(p => { p.x+=p.vx; p.y+=p.vy; p.z+=p.vz; p.vy-=.12; p.life--; });
+  particles = particles.filter(p => p.life > 0);
+  texts.forEach(t => { t.y += .15; t.life--; });
+  texts = texts.filter(t => t.life > 0);
+
+  cars = cars.filter(c => !c.dead);
+
+  const px = player.inCar ? player.inCar.x : player.x;
+  const pz = player.inCar ? player.inCar.z : player.z;
+  let targetYaw = cam.yaw;
+  if(player.inCar) targetYaw = player.inCar.angle;
+  else if(Math.hypot(player.__mx||0, player.__mz||0) > 0) targetYaw = player.angle;
+  cam.yaw = lerpAng(cam.yaw, targetYaw, .08);
+  const dist = player.inCar ? 55 : 28;
+  const hgt = player.inCar ? 30 : 17;
+  const tx = px - Math.cos(cam.yaw)*dist;
+  const tz = pz - Math.sin(cam.yaw)*dist;
+  cam.x += (tx - cam.x) * .15;
+  cam.z += (tz - cam.z) * .15;
+  cam.y += (hgt - cam.y) * .1;
+  if(shake > 0) shake -= .5;
+}
+
+/* ---------- render ---------- */
+const skyGrad = ctx.createLinearGradient(0,0,0,H);
+skyGrad.addColorStop(0, '#14062e');
+skyGrad.addColorStop(.45, '#3a1454');
+skyGrad.addColorStop(.62, '#8a2a5a');
+skyGrad.addColorStop(.72, '#e0644a');
+skyGrad.addColorStop(1, '#2a1840');
+
+function drawGround(){
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0,0,W,H);
+  const R = 3;
+  const ck = Math.floor(cam.x/TILE), cm = Math.floor(cam.z/TILE);
+  for(let k=ck-R; k<=ck+R; k++){
+    for(let m=cm-R; m<=cm+R; m++){
+      if(k<0 || m<0 || k>=NKX || m>=NKY) continue;
+      const gx = k*TILE, gz = m*TILE;
+      const corners = [[gx,gz],[gx+TILE,gz],[gx+TILE,gz+TILE],[gx,gz+TILE]];
+      _tmpPts.length = 0;
+      for(const [x,z] of corners){ toCam(x, 0, z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+      drawWorldPoly(_tmpPts, '#4a4a55');
+      _tmpPts.length = 0;
+      for(const [x,z] of [[gx+ROADW,gz+ROADW],[gx+TILE,gz+ROADW],[gx+TILE,gz+TILE],[gx+ROADW,gz+TILE]]){ toCam(x, 0, z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+      drawWorldPoly(_tmpPts, '#3a3a46');
+      _tmpPts.length = 0;
+      for(const [x,z] of [[gx+ROADW,gz+ROADW],[gx+TILE,gz+ROADW],[gx+TILE,gz+TILE],[gx+ROADW,gz+TILE]]){ toCam(x, .1, z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+      drawWorldPoly(_tmpPts, '#3a3a46');
+    }
+  }
+  for(let k=Math.max(0,ck-R); k<=Math.min(NKX-1,ck+R); k++){
+    _tmpPts.length = 0;
+    for(const [x,z] of [[k*TILE, 0],[k*TILE+ROADW, 0],[k*TILE+ROADW, WH],[k*TILE, WH]]){ toCam(x, .2, z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+    drawWorldPoly(_tmpPts, '#26262e');
+  }
+  for(let m=Math.max(0,cm-R); m<=Math.min(NKY-1,cm+R); m++){
+    _tmpPts.length = 0;
+    for(const [x,z] of [[0, m*TILE],[WW, m*TILE],[WW, m*TILE+ROADW],[0, m*TILE+ROADW]]){ toCam(x, .2, z, _pp); _tmpPts.push({x:_pp.x, y:_pp.y, z:_pp.z}); }
+    drawWorldPoly(_tmpPts, '#26262e');
+  }
+}
+
+function drawSun(){
+  const s = project(toCam(1400, 60, 200, _pp));
+  if(s.z > NEAR && s.x > -40 && s.x < W+40 && s.y > -40 && s.y < H+40){
+    ctx.fillStyle = '#ffd9a0';
+    ctx.beginPath(); ctx.arc(s.x, s.y, 14, 0, 7); ctx.fill();
+    ctx.globalAlpha = .35;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 24, 0, 7); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function render(){
+  ctx.save();
+  if(shake > 0) ctx.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake);
+  camPrep();
+  drawGround();
+  drawSun();
+
+  const list = [];
+  const ck = Math.floor(cam.x/TILE), cm = Math.floor(cam.z/TILE);
+  for(let k=ck-2; k<=ck+2; k++){
+    for(let m=cm-2; m<=cm+2; m++){
+      if(k<0 || m<0 || k>=NKX || m>=NKY) continue;
+      const h = hash2(k,m);
+      const bx = k*TILE + ROADW + SIDE + (TILE-ROADW-SIDE)/2;
+      const bz = m*TILE + ROADW + SIDE + (TILE-ROADW-SIDE)/2;
+      const w = (TILE-ROADW-SIDE) - 10;
+      const hgt = 30 + (h % 65);
+      const col = BLD_COLORS[h % BLD_COLORS.length];
+      const neon = (h % 3 === 0) ? NEONS[h % NEONS.length] : null;
+      pushBox(list, bx, bz, 0, w/2, w/2, 0, hgt, col, neon);
+    }
+  }
+
+  cars.forEach(c => {
+    pushBox(list, c.x, c.z, c.angle, 9, 5, 0.5, 4.5, c.color);
+    pushBox(list, c.x, c.z, c.angle, 4, 4, 4.5, 7.5, c.type==='cop' ? '#1a1a26' : shade(c.color,.7,0));
+    if(c.type === 'cop'){
+      const flip = (time % 20) < 10;
+      pushBox(list, c.x, c.z, c.angle, 2, 2, 7.5, 9, flip ? '#ff3344' : '#3344ff');
+    }
+    if(c.hurt > 0) pushBox(list, c.x, c.z, c.angle, 9.5, 5.5, 4, 5, '#ffffff');
+  });
+
+  peds.forEach(p => {
+    if(p.dead){ pushBox(list, p.x, p.z, 0, 3, 1.2, 0, 1, '#7a2a3a'); return; }
+    pushBox(list, p.x, p.z, Math.atan2(p.dz, p.dx)||0, 1.5, 1.5, 1, 6, p.color);
+    pushBox(list, p.x, p.z, 0, 1, 1, 6, 8, '#e0b48a');
+  });
+
+  pickups.forEach(pk => {
+    const b = Math.sin(pk.bob)*1.5;
+    pushBox(list, pk.x, pk.z, time*.05, 2, 2, 3+b, 7+b, '#67d977', '#b0ffb0');
+  });
+
+  particles.forEach(p => {
+    pushBox(list, p.x, p.z, 0, p.size, p.size, Math.max(0,p.y-p.size), p.y+p.size, p.col);
+  });
+
+  if(!player.inCar && state === ST.PLAY){
+    const bob = Math.sin(player.anim*2)*.5;
+    pushBox(list, player.x, player.z, player.angle, 2, 2.2, 1+bob, 7+bob, '#e05590');
+    pushBox(list, player.x, player.z, player.angle, 2.4, 1, 3+bob, 5+bob, '#2a8a6a');
+    pushBox(list, player.x, player.z, 0, 1.2, 1.2, 7+bob, 9.5+bob, '#e0b48a');
+  }
+
+  list.sort((a,b) => b.d - a.d);
+  list.forEach(o => o.draw());
+
+  texts.forEach(t => {
+    toCam(t.x, t.y, t.z, _pp);
+    if(_pp.z < NEAR) return;
+    const s = project(_pp);
+    ctx.globalAlpha = Math.min(1, t.life/25);
+    ctx.font = 'bold 8px monospace'; ctx.fillStyle = t.col; ctx.textAlign = 'center';
+    ctx.fillText(t.str, s.x, s.y);
+  });
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+
+  if(wanted >= 3){
+    ctx.globalAlpha = .12 + Math.sin(time*.2)*.06;
+    ctx.fillStyle = '#ff2244'; ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha = 1;
+  }
+  drawHUD();
+  if(showTouch && state === ST.PLAY) drawTouchUI();
+  ctx.restore();
+  if(state === ST.MENU) drawCenter('VICE PIXEL 3D', 'STEAL CARS - GRAB CASH - DODGE COPS', '#4adfff');
+  if(state === ST.DEAD) drawCenter('WASTED', '$' + cash + '   BEST $' + best, '#ff3344');
+}
+
+function drawTouchUI(){
+  const j = touchUI.joy;
+  ctx.globalAlpha = .35;
+  ctx.beginPath(); ctx.arc(j.cx, j.cy, j.r, 0, 7);
+  ctx.lineWidth = 2; ctx.strokeStyle = '#ff7ad9'; ctx.stroke();
+  ctx.beginPath(); ctx.arc(j.kx, j.ky, 10, 0, 7);
+  ctx.fillStyle = '#ff7ad9'; ctx.fill();
+  touchUI.btns.forEach(b => {
+    const near = cars.some(c => Math.hypot(c.x-player.x, c.z-player.z) < 30) || !!player.inCar;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7);
+    ctx.fillStyle = b.col;
+    ctx.globalAlpha = near ? .6 + Math.sin(time*.3)*.2 : .3;
+    ctx.fill();
+    ctx.fillStyle = '#1a0a14'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center';
+    ctx.fillText(b.label, b.x, b.y+3);
+  });
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+}
+
+function drawHUD(){
+  ctx.font = '8px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#00000090';
+  ctx.fillRect(4, 4, 60, 10);
+  ctx.fillStyle = '#67d977';
+  ctx.fillText('$' + cash, 8, 12);
+  ctx.fillStyle = '#300a0a'; ctx.fillRect(4, 17, 50, 4);
+  ctx.fillStyle = player.hp > 30 ? '#67d977' : '#ff4a4a';
+  ctx.fillRect(4, 17, 50*(Math.max(0,player.hp)/100), 4);
+
+  for(let i=0;i<5;i++){
+    const x = 4 + i*9, y = 25;
+    ctx.save();
+    ctx.translate(x, y); ctx.rotate(Math.PI/4);
+    ctx.fillStyle = i < wanted ? '#ffd24a' : '#3a3a4a';
+    ctx.fillRect(-3, -3, 6, 6);
+    ctx.restore();
+  }
+  if(player.inCar){
+    ctx.fillStyle = '#0a0a14'; ctx.fillRect(4, 34, 50, 4);
+    ctx.fillStyle = '#4adfff';
+    ctx.fillRect(4, 34, 50*Math.max(0, player.inCar.hp/player.inCar.maxHp), 4);
+  }
+
+  const mx = W-56, my = 4, mw = 52, mh = 39;
+  ctx.globalAlpha = .75;
+  ctx.fillStyle = '#0a0a14'; ctx.fillRect(mx-1, my-1, mw+2, mh+2);
+  ctx.fillStyle = '#1a1a26'; ctx.fillRect(mx, my, mw, mh);
+  ctx.fillStyle = '#2a2a3a';
+  for(let k=0;k<NKX;k++) ctx.fillRect(mx + k*TILE*(mw/WW), my, 1, mh);
+  for(let m=0;m<NKY;m++) ctx.fillRect(mx, my + m*TILE*(mh/WH), mw, 1);
+  ctx.globalAlpha = 1;
+  const sc = mw/WW;
+  const mxp = x => mx + x*sc, myp = z => my + z*(mh/WH);
+  cars.forEach(c => {
+    if(c.type === 'cop') ctx.fillStyle = (time%20<10) ? '#ff3344' : '#ffffff';
+    else ctx.fillStyle = '#8888aa';
+    ctx.fillRect(mxp(c.x), myp(c.z), 2, 2);
+  });
+  ctx.fillStyle = '#67d977';
+  pickups.forEach(pk => ctx.fillRect(mxp(pk.x), myp(pk.z), 2, 2));
+  const px2 = player.inCar ? player.inCar.x : player.x;
+  const pz2 = player.inCar ? player.inCar.z : player.z;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(mxp(px2)-1, myp(pz2)-1, 3, 3);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#9a8ab5';
+  ctx.fillText('BEST $' + best, W-60, 12);
+  ctx.textAlign = 'left';
+}
+
+function drawCenter(t1, t2, col){
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 18px monospace';
+  ctx.fillStyle = col;
+  ctx.fillText(t1, W/2, H/2-16);
+  ctx.font = '8px monospace';
+  ctx.fillStyle = '#ccc';
+  ctx.fillText(t2, W/2, H/2+4);
+  if(time % 60 < 40){
+    ctx.fillStyle = '#4adfff';
+    ctx.fillText(state===ST.DEAD ? 'PRESS SPACE / TAP TO RETRY' : 'PRESS SPACE / TAP TO PLAY', W/2, H/2+24);
+  }
+  ctx.textAlign = 'left';
+}
+
+function loop(){ update(); render(); requestAnimationFrame(loop); }
+loop();
+
+window.__gta = {
+  get player(){ return player; },
+  get cars(){ return cars; },
+  get peds(){ return peds; },
+  get pickups(){ return pickups; },
+  get cam(){ return cam; },
+  get wanted(){ return wanted; },
+  get cash(){ return cash; },
+  setWanted(v){ wanted = clamp(v,0,5); wantedHeat = 600; },
+  get state(){ return state; },
+  steal(){ tryEnterExit(); }
+};
+})();
+</script>
+</body>
+</html>
