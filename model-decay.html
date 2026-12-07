@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>MODEL DECAY — defend your AI</title>
+<style>
+  :root { --bg:#0a0a12; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; background:var(--bg); overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; font-family:monospace; }
+  #wrap { position:relative; }
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    display:block;
+    border:2px solid #222;
+    box-shadow:0 0 40px rgba(0,255,170,.08);
+  }
+  #tip { color:#3a4a55; font-size:11px; margin-top:8px; text-align:center; letter-spacing:1px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="320" height="180"></canvas>
+  <div id="tip">WASD / ARROWS move &nbsp;·&nbsp; MOUSE aim &nbsp;·&nbsp; SPACE / CLICK fire &nbsp;·&nbsp; P pause</div>
+</div>
+<script>
+(() => {
+"use strict";
+
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+const W = 320, H = 180;
+
+/* ---------- scale ---------- */
+function fit() {
+  const s = Math.max(1, Math.floor(Math.min(innerWidth / W, (innerHeight - 40) / H)));
+  cvs.style.width = W * s + 'px';
+  cvs.style.height = H * s + 'px';
+}
+addEventListener('resize', fit); fit();
+
+/* ---------- model ladder (newest -> oldest) ---------- */
+const MODELS = [
+  { name: 'CLAUDE OPUS 4.5',   color: '#ffd166', core: '#ff9f1c', tier: 0 },
+  { name: 'CLAUDE SONNET 4.5', color: '#c8f169', core: '#8ac926', tier: 1 },
+  { name: 'CLAUDE OPUS 4.1',   color: '#7ae0c3', core: '#2ec4b6', tier: 2 },
+  { name: 'CLAUDE SONNET 4',   color: '#6ec6ff', core: '#3a86ff', tier: 3 },
+  { name: 'CLAUDE SONNET 3.7', color: '#c792ea', core: '#9d4edd', tier: 4 },
+  { name: 'CLAUDE SONNET 3.5', color: '#ff6b6b', core: '#d90429', tier: 5 },
+];
+const FINAL = MODELS.length - 1;
+
+/* ---------- audio ---------- */
+let AC = null;
+function beep(freq, dur, type='square', vol=0.05) {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g).connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) {}
+}
+
+/* ---------- input ---------- */
+const keys = {};
+let mouse = { x: W/2, y: H/2, down: false };
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if (e.key.toLowerCase() === 'p' && G.state === 'play') G.state = 'pause';
+  else if (e.key.toLowerCase() === 'p' && G.state === 'pause') G.state = 'play';
+  if (e.key === ' ' || e.key === 'Enter') {
+    if (G.state === 'title') startGame();
+    else if (G.state === 'over') G.state = 'title';
+  }
+});
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+cvs.addEventListener('mousemove', e => {
+  const r = cvs.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) / r.width * W;
+  mouse.y = (e.clientY - r.top) / r.height * H;
+});
+cvs.addEventListener('mousedown', () => {
+  mouse.down = true;
+  if (G.state === 'title') startGame();
+  else if (G.state === 'over') G.state = 'title';
+});
+addEventListener('mouseup', () => mouse.down = false);
+
+/* ---------- helpers ---------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const dist2 = (a, b) => { const dx = a.x - b.x, dy = a.y - b.y; return dx*dx + dy*dy; };
+
+function px(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(x|0, y|0, w, h); }
+
+/* ---------- game state ---------- */
+const G = {
+  state: 'title',           // title | play | pause | over
+  t: 0, score: 0, wave: 0,
+  tier: 0,                  // index into MODELS
+  shake: 0, flash: 0, glitch: 0,
+  msg: null, msgT: 0,
+  spawnTimer: 0,
+};
+let player, bullets, enemies, parts, core;
+
+function startGame() {
+  G.state = 'play'; G.t = 0; G.score = 0; G.wave = 0;
+  G.tier = 0; G.shake = 0; G.flash = 0; G.glitch = 0;
+  G.spawnTimer = 60; G.msg = null;
+  player = { x: W/2, y: H - 50, vx: 0, vy: 0, cool: 0 };
+  bullets = []; enemies = []; parts = [];
+  core = { x: W/2, y: H - 18, r: 10 };
+  nextWave();
+  beep(660, .08); beep(880, .08);
+}
+
+function nextWave() {
+  G.wave++;
+  G.spawnTimer = 90;
+  G.msg = 'WAVE ' + G.wave; G.msgT = 90;
+  beep(520, .1, 'triangle'); setTimeout(() => beep(780, .1, 'triangle'), 100);
+}
+
+/* ---------- enemies ---------- */
+const ETYPES = [
+  { c:'#ff5d8f', hp:1, spd:.45, size:4, score:10 },  // bug
+  { c:'#ff9e40', hp:3, spd:.22, size:6, score:30 },  // patch
+  { c:'#b388ff', hp:2, spd:.6,  size:5, score:20 },  // worm
+];
+
+function spawnEnemy() {
+  const roll = Math.random();
+  let ti = 0;
+  if (G.wave >= 2 && roll > .6) ti = 1;
+  if (G.wave >= 3 && roll > .85) ti = 2;
+  const t = ETYPES[ti];
+  const side = Math.random() * 4;
+  let x, y;
+  if (side < 1) { x = rnd(0, W); y = -8; }
+  else if (side < 2) { x = W + 8; y = rnd(0, H - 30); }
+  else if (side < 3) { x = rnd(0, W); y = -8; }
+  else { x = -8; y = rnd(0, H - 30); }
+  const speedMul = 1 + G.tier * 0.08 + G.wave * 0.03;
+  enemies.push({
+    x, y, type: ti, hp: t.hp, spd: t.spd * speedMul,
+    size: t.size, wob: rnd(0, Math.PI * 2), hitT: 0,
+  });
+}
+
+function boom(x, y, c, n = 10) {
+  for (let i = 0; i < n; i++) {
+    parts.push({ x, y, vx: rnd(-1.5,1.5), vy: rnd(-1.5,1.5), life: rnd(10,30), c });
+  }
+}
+
+function downgrade() {
+  if (G.tier < FINAL) {
+    G.tier++;
+    G.flash = 20; G.shake = 12; G.glitch = 60;
+    G.msg = 'DOWNGRADED → ' + MODELS[G.tier].name; G.msgT = 120;
+    boom(core.x, core.y, MODELS[G.tier].color, 24);
+    beep(200, .3, 'sawtooth', .08); setTimeout(() => beep(150, .4, 'sawtooth', .08), 120);
+  }
+  if (G.tier >= FINAL) {
+    G.state = 'over';
+    G.flash = 30; G.shake = 20;
+    boom(core.x, core.y, '#ff6b6b', 40);
+    beep(120, .6, 'sawtooth', .1);
+  }
+}
+
+/* ---------- update ---------- */
+function update() {
+  G.t++;
+  if (G.shake > 0) G.shake *= 0.85;
+  if (G.flash > 0) G.flash--;
+  if (G.glitch > 0) G.glitch--;
+  if (G.msgT > 0) G.msgT--;
+
+  // player move
+  const sp = 0.9 + (FINAL - G.tier) * 0.08;   // newer model = faster
+  let dx = 0, dy = 0;
+  if (keys['a'] || keys['arrowleft']) dx--;
+  if (keys['d'] || keys['arrowright']) dx++;
+  if (keys['w'] || keys['arrowup']) dy--;
+  if (keys['s'] || keys['arrowdown']) dy++;
+  if (dx && dy) { dx *= .707; dy *= .707; }
+  player.vx = player.vx * .8 + dx * sp * .5;
+  player.vy = player.vy * .8 + dy * sp * .5;
+  player.x = Math.max(4, Math.min(W-4, player.x + player.vx));
+  player.y = Math.max(4, Math.min(H-8, player.y + player.vy));
+
+  // shoot
+  if (player.cool > 0) player.cool--;
+  const fireRate = 14 - (FINAL - G.tier);      // newer model = faster fire
+  if ((keys[' '] || mouse.down) && player.cool <= 0) {
+    player.cool = Math.max(5, fireRate);
+    const ang = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+    bullets.push({ x: player.x, y: player.y, vx: Math.cos(ang)*3.2, vy: Math.sin(ang)*3.2, life: 90 });
+    beep(880 - G.tier*60, .04, 'square', .03);
+  }
+
+  // bullets
+  for (const b of bullets) {
+    b.x += b.vx; b.y += b.vy; b.life--;
+    if (b.x < 0 || b.x > W || b.y < 0 || b.y > H) b.life = 0;
+  }
+  bullets = bullets.filter(b => b.life > 0);
+
+  // spawn
+  G.spawnTimer--;
+  const active = enemies.length;
+  const maxE = 4 + G.wave * 2;
+  if (G.spawnTimer <= 0 && active < maxE) {
+    spawnEnemy();
+    G.spawnTimer = Math.max(18, 55 - G.wave * 3 - G.tier * 4);
+  }
+  if (G.t % (60 * 20) === 0) nextWave();
+
+  // enemies
+  for (const e of enemies) {
+    e.wob += .1;
+    if (e.hitT > 0) e.hitT--;
+    const ang = Math.atan2(core.y - e.y, core.x - e.x);
+    if (e.type === 2) {  // worm zigzag
+      const perp = ang + Math.PI/2;
+      e.x += Math.cos(ang) * e.spd + Math.cos(perp) * Math.sin(e.wob) * .7;
+      e.y += Math.sin(ang) * e.spd + Math.sin(perp) * Math.sin(e.wob) * .7;
+    } else {
+      e.x += Math.cos(ang) * e.spd;
+      e.y += Math.sin(ang) * e.spd;
+    }
+    // bullet hit
+    for (const b of bullets) {
+      if (dist2(b, e) < (e.size+2)*(e.size+2)) {
+        b.life = 0; e.hp--; e.hitT = 6;
+        boom(b.x, b.y, '#fff', 3);
+        if (e.hp <= 0) {
+          e.dead = true;
+          G.score += ETYPES[e.type].score;
+          boom(e.x, e.y, ETYPES[e.type].c, 12);
+          beep(300 + ETYPES[e.type].score, .06, 'triangle', .04);
+        }
+      }
+    }
+    // reach core
+    if (!e.dead && dist2(e, core) < (core.r+2)*(core.r+2)) {
+      e.dead = true;
+      boom(e.x, e.y, '#ff6b6b', 16);
+      downgrade();
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  // particles
+  for (const p of parts) { p.x += p.vx; p.y += p.vy; p.vx *= .95; p.vy *= .95; p.life--; }
+  parts = parts.filter(p => p.life > 0);
+}
+
+/* ---------- draw ---------- */
+function drawCore() {
+  const m = MODELS[G.tier];
+  const pulse = Math.sin(G.t * .08) * 1.5;
+  const r = core.r + pulse;
+  // rings
+  for (let i = 3; i >= 1; i--) {
+    ctx.globalAlpha = .12 * i;
+    px(core.x - r - i*2, core.y - r - i*2, (r+i*2)*2, (r+i*2)*2, m.core);
+  }
+  ctx.globalAlpha = 1;
+  // diamond core
+  for (let row = -r; row <= r; row++) {
+    const wdt = (r - Math.abs(row)) * 1.4;
+    px(core.x - wdt, core.y + row, wdt*2, 1, row % 2 ? m.core : m.color);
+  }
+  // eye
+  px(core.x - 2, core.y - 2, 4, 4, '#0a0a12');
+  px(core.x - 1, core.y - 1, 2, 2, m.color);
+  // hp pips = remaining tiers
+  for (let i = 0; i < FINAL - G.tier; i++) {
+    px(core.x - 10 + i*5, core.y + 14, 3, 2, m.color);
+  }
+}
+
+function drawPlayer() {
+  const m = MODELS[G.tier];
+  const ang = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  ctx.save();
+  ctx.translate(player.x|0, player.y|0);
+  ctx.rotate(ang);
+  px(-3, -3, 6, 6, '#e8f1f2');
+  px(2, -1, 4, 2, m.color);   // barrel
+  px(-1, -1, 2, 2, m.core);
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (G.shake > .5) ctx.translate(rnd(-G.shake, G.shake)|0, rnd(-G.shake, G.shake)|0);
+
+  // bg grid
+  px(0, 0, W, H, '#0a0a12');
+  ctx.globalAlpha = .08;
+  for (let x = 0; x < W; x += 16) px(x, 0, 1, H, '#2ec4b6');
+  for (let y = 0; y < H; y += 16) px(0, y, W, 1, '#2ec4b6');
+  ctx.globalAlpha = 1;
+
+  // scanline band
+  const sy = (G.t * 1.2) % (H + 40) - 20;
+  ctx.globalAlpha = .04;
+  px(0, sy, W, 12, '#ffffff');
+  ctx.globalAlpha = 1;
+
+  if (G.state !== 'title') {
+    drawCore();
+
+    // enemies
+    for (const e of enemies) {
+      const c = e.hitT > 0 ? '#ffffff' : ETYPES[e.type].c;
+      const s = e.size;
+      px(e.x - s/2, e.y - s/2, s, s, c);
+      px(e.x - s/2 - 1, e.y, s + 2, 1, c);      // glitch wings
+      px(e.x - 1, e.y - 1, 2, 2, '#0a0a12');
+    }
+
+    // bullets
+    for (const b of bullets) px(b.x - 1, b.y - 1, 2, 2, '#e8f1f2');
+
+    // particles
+    for (const p of parts) {
+      ctx.globalAlpha = Math.min(1, p.life / 15);
+      px(p.x, p.y, 2, 2, p.c);
+    }
+    ctx.globalAlpha = 1;
+
+    drawPlayer();
+
+    // HUD
+    const m = MODELS[G.tier];
+    px(2, 2, W - 4, 9, '#0e1420');
+    ctx.font = '7px monospace';
+    ctx.fillStyle = m.color;
+    ctx.fillText(m.name, 5, 9);
+    ctx.fillStyle = '#7a8b99';
+    ctx.fillText('WAVE ' + G.wave, 130, 9);
+    ctx.fillStyle = '#e8f1f2';
+    ctx.fillText('SCORE ' + G.score, 250, 9);
+
+    // message
+    if (G.msgT > 0 && G.msg) {
+      ctx.font = '8px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = G.msg.startsWith('DOWNGRADED') ? '#ff6b6b' : m.color;
+      ctx.fillText(G.msg, W/2, 40);
+      ctx.textAlign = 'left';
+    }
+
+    if (G.state === 'pause') {
+      ctx.fillStyle = 'rgba(10,10,18,.7)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.font = '10px monospace';
+      ctx.fillStyle = '#e8f1f2';
+      ctx.textAlign = 'center';
+      ctx.fillText('PAUSED — press P', W/2, H/2);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  // glitch overlay on downgrade
+  if (G.glitch > 0 && Math.random() < .5) {
+    const gy = rnd(0, H)|0, gh = rnd(2, 8)|0;
+    try {
+      const img = ctx.getImageData(0, gy, W, gh);
+      ctx.putImageData(img, rnd(-6,6)|0, gy);
+    } catch (e) {}
+  }
+
+  ctx.restore();
+
+  // title / game over screens
+  if (G.state === 'title') {
+    ctx.fillStyle = 'rgba(10,10,18,.85)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = '16px monospace';
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('MODEL DECAY', W/2, 52);
+    ctx.font = '7px monospace';
+    ctx.fillStyle = '#7a8b99';
+    ctx.fillText('rogue code is crawling toward your AI core', W/2, 74);
+    ctx.fillText('every breach DOWNGRADES it one version', W/2, 86);
+    ctx.fillText('OPUS 4.5 → SONNET 3.5 ... at 3.5 you lose', W/2, 98);
+    ctx.fillStyle = '#e8f1f2';
+    ctx.fillText('CLICK or SPACE to boot', W/2, 128);
+    ctx.textAlign = 'left';
+  } else if (G.state === 'over') {
+    ctx.fillStyle = 'rgba(10,10,18,.8)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = '14px monospace';
+    ctx.fillStyle = '#ff6b6b';
+    ctx.fillText('ROLLBACK COMPLETE', W/2, 66);
+    ctx.font = '8px monospace';
+    ctx.fillStyle = '#7a8b99';
+    ctx.fillText('your AI is now Sonnet 3.5', W/2, 84);
+    ctx.fillStyle = '#e8f1f2';
+    ctx.fillText('SCORE ' + G.score + '   WAVE ' + G.wave, W/2, 102);
+    ctx.fillText('CLICK to retry', W/2, 120);
+    ctx.textAlign = 'left';
+  }
+
+  // white flash
+  if (G.flash > 0) {
+    ctx.globalAlpha = G.flash / 40;
+    px(0, 0, W, H, '#ffffff');
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ---------- loop ---------- */
+function loop() {
+  if (G.state === 'play') update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+})();
+</script>
+</body>
+</html>
