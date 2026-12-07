@@ -18,7 +18,7 @@
     box-shadow: 0 0 40px rgba(120,80,255,.35), 0 0 120px rgba(0,150,255,.15);
     border:4px solid #2a2a4a;
   }
-  canvas { display:block; image-rendering: pixelated; }
+  canvas { display:block; image-rendering: pixelated; touch-action:none; }
   #hud-tip { font-size:8px; color:#8888aa; letter-spacing:1px; text-align:center; line-height:1.8; }
   #title { font-size:14px; color:#9fd8ff; text-shadow:2px 2px 0 #16324a, 0 0 12px #4aa0ff; }
   #title span { color:#ff7ad9; text-shadow:2px 2px 0 #3a1440, 0 0 12px #ff4ad0; }
@@ -28,8 +28,9 @@
   <div id="title">PIXEL <span>GOJO</span> — CURSE EXORCIST</div>
   <div id="wrap"><canvas id="game" width="320" height="240"></canvas></div>
   <div id="hud-tip">
-    WASD/ARROWS: MOVE &nbsp; J/SPACE: BLUE BLAST &nbsp; K: RED (3 HITS) &nbsp; L: HOLLOW PURPLE (FULL CHARGE)<br>
-    SURVIVE THE CURSES. COMBO INCREASES YOUR CHARGE.
+    WASD/ARROWS: MOVE &nbsp; J/SPACE: BLUE &nbsp; K: RED &nbsp; L: HOLLOW PURPLE &nbsp; T: AWAKEN<br>
+    FILL THE CYAN BAR (KILLS), THEN AWAKEN INTO FINAL GOJO (VS SUKUNA MODE).<br>
+    MOBILE: LEFT STICK MOVES · RIGHT BUTTONS ATTACK.
   </div>
 
 <script>
@@ -131,6 +132,32 @@ const GOJO_JUMP = [
 "................",
 "................"
 ];
+const GOJO_FINAL = [
+"....OOOOOO......",
+"...OHHHHHHO.....",
+"..OHHHHHHHHO....",
+".OHHHHHHHHHHO...",
+".OHHHHHHHHHHO...",
+".OHhSSSSSSShHO..",
+".OHhSESSSEShHO..",
+".OHhSSSSSSShHO..",
+".OHHsSSSSSsHHO..",
+".OHHOOOOOOOHHO..",
+".OHhOUUUUUUhHO..",
+"OHHuUUUUUUUuHHO.",
+"OHhUUUUUUUUUhHO.",
+"OHhUUUUUUUUUhHO.",
+".OhUUUUUUUUUhO..",
+"..OUUUUUUUUUO...",
+"..OUUUUUUUUUO...",
+"..OUDUUUUUDUO...",
+"..OdU.UU.UdUO...",
+"..OOU.OU.UOUO...",
+"...OU.OU.UOU....",
+"...OdUO.OUdO....",
+"...OOOO.OOOO....",
+"................"
+];
 
 function pal(ch){
   switch(ch){
@@ -145,6 +172,7 @@ function pal(ch){
     case 'u': return C.uniHi;
     case 'd': return C.uniLo;
     case 'D': return C.uniLo;
+    case 'E': return '#7adfff';
     default: return null;
   }
 }
@@ -158,7 +186,8 @@ function makeSprite(rows){
 const SPR = {
   idle: makeSprite(GOJO_IDLE),
   run:  makeSprite(GOJO_RUN),
-  jump: makeSprite(GOJO_JUMP)
+  jump: makeSprite(GOJO_JUMP),
+  final: makeSprite(GOJO_FINAL)
 };
 
 /* ---------- curse sprite (14x14 blob) ---------- */
@@ -214,6 +243,7 @@ let state = ST.MENU;
 let score=0, best=Number(localStorage.getItem('gojoBest')||0), combo=0, comboTimer=0;
 let wave=1, spawnTimer=90, shake=0, time=0;
 let purpleFlash=0, purpleUnlocked=0;
+let awakenMeter=0, awakenFlash=0;
 
 const keys = {};
 addEventListener('keydown', e=>{
@@ -224,16 +254,74 @@ addEventListener('keydown', e=>{
   if(e.key.toLowerCase()==='j') fire('blue');
   if(e.key.toLowerCase()==='k') fire('red');
   if(e.key.toLowerCase()==='l') fire('purple');
+  if(e.key.toLowerCase()==='t') tryAwaken();
 });
 addEventListener('keyup', e=>{ keys[e.key.toLowerCase()]=false; });
 cv.addEventListener('pointerdown', ()=>{ if(state!==ST.PLAY) start(); });
 
-const player = { x:60, y:GROUND-24, vx:0, vy:0, w:12, h:22, onGround:true, face:1, hp:5, maxHp:5, inv:0, anim:0, charge:0 };
+/* ---------- touch controls ---------- */
+const touchKeys={left:false,right:false,jump:false};
+const touchMap=new Map();
+let showTouch=false;
+const touchUI={
+  joy:{cx:56, cy:H-50, r:30, id:null},
+  btns:[
+    {id:'awaken', x:W-28, y:H-140, r:17, label:'GOD',  col:'#7adfff'},
+    {id:'purple', x:W-66, y:H-96,  r:17, label:'PRP',  col:'#b060ff'},
+    {id:'jump',   x:W-28, y:H-90,  r:17, label:'JUMP', col:'#4aa0ff'},
+    {id:'blue',   x:W-66, y:H-48,  r:17, label:'BLUE', col:'#4aa0ff'},
+    {id:'red',    x:W-28, y:H-42,  r:17, label:'RED',  col:'#ff4a6a'}
+  ]
+};
+function canvasPos(t){
+  const r=cv.getBoundingClientRect();
+  return {x:(t.clientX-r.left)*W/r.width, y:(t.clientY-r.top)*H/r.height};
+}
+function btnAt(p){ return touchUI.btns.find(b=>Math.hypot(p.x-b.x,p.y-b.y)<=b.r+8); }
+cv.addEventListener('touchstart', e=>{
+  e.preventDefault(); showTouch=true;
+  if(state!==ST.PLAY){ start(); return; }
+  [...e.changedTouches].forEach(t=>{
+    const p=canvasPos(t), b=btnAt(p);
+    if(b){
+      touchMap.set(t.identifier,b.id);
+      if(b.id==='blue')fire('blue');
+      if(b.id==='red')fire('red');
+      if(b.id==='purple')fire('purple');
+      if(b.id==='awaken')tryAwaken();
+      if(b.id==='jump')touchKeys.jump=true;
+    } else if(p.x<W/2 && touchUI.joy.id===null){
+      touchUI.joy.id=t.identifier;
+    }
+  });
+},{passive:false});
+cv.addEventListener('touchmove', e=>{
+  e.preventDefault();
+  [...e.changedTouches].forEach(t=>{
+    if(t.identifier===touchUI.joy.id){
+      const p=canvasPos(t), dx=p.x-touchUI.joy.cx, dy=p.y-touchUI.joy.cy;
+      touchKeys.left=dx<-8; touchKeys.right=dx>8; touchKeys.jump=dy<-14;
+    }
+  });
+},{passive:false});
+function endTouch(e){
+  e.preventDefault();
+  [...e.changedTouches].forEach(t=>{
+    const b=touchMap.get(t.identifier);
+    if(b){ if(b==='jump')touchKeys.jump=false; touchMap.delete(t.identifier); }
+    if(t.identifier===touchUI.joy.id){ touchUI.joy.id=null; touchKeys.left=touchKeys.right=touchKeys.jump=false; }
+  });
+}
+cv.addEventListener('touchend', endTouch, {passive:false});
+cv.addEventListener('touchcancel', endTouch, {passive:false});
+
+const player = { x:60, y:GROUND-24, vx:0, vy:0, w:12, h:22, onGround:true, face:1, hp:5, maxHp:5, inv:0, anim:0, charge:0, form:'base', formTimer:0 };
 let bullets=[], enemies=[], particles=[], texts=[];
 
 function start(){
   state=ST.PLAY; score=0; combo=0; wave=1; spawnTimer=60;
-  player.x=60; player.y=GROUND-24; player.vx=0; player.vy=0; player.hp=player.maxHp; player.inv=0; player.charge=0;
+  player.x=60; player.y=GROUND-24; player.vx=0; player.vy=0; player.hp=player.maxHp; player.inv=0; player.charge=0; player.form='base'; player.formTimer=0;
+  awakenMeter=0; awakenFlash=0;
   bullets=[]; enemies=[]; particles=[]; texts=[];
   beep(440,.1,'square',.05,220); setTimeout(()=>beep(660,.15,'square',.05,220),100);
 }
@@ -249,23 +337,42 @@ function burst(x,y,col,n=10,spd=3){
 function fire(type){
   if(state!==ST.PLAY) return;
   if(type==='blue'){
-    bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*4.5, vy:0, r:4, col:'#4aa0ff', glow:'#bfe0ff', dmg:1, type:'blue', life:80});
-    beep(600,.12,'sine',.06,-300); burst(player.x+6+player.face*12, player.y+9, '#4aa0ff', 6, 2);
+    const fin = player.form==='final';
+    bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*(fin?6:4.5), vy:0, r:fin?6:4, col:fin?'#7adfff':'#4aa0ff', glow:fin?'#e0faff':'#bfe0ff', dmg:fin?2:1, type:'blue', life:80});
+    beep(fin?700:600,.12,'sine',.06,-300); burst(player.x+6+player.face*12, player.y+9, fin?'#7adfff':'#4aa0ff', 6, 2);
   }
   if(type==='red'){
-    if(player.charge<100) return;
-    player.charge=0;
+    const cost = player.form==='final'? 50 : 100;
+    if(player.charge<cost) return;
+    player.charge-=cost;
     bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*3.2, vy:0, r:6, col:'#ff4a6a', glow:'#ffc0cc', dmg:3, type:'red', life:90, pierce:true});
     beep(200,.25,'sawtooth',.07,-100); shake=6; burst(player.x+6+player.face*12, player.y+9, '#ff4a6a', 14, 3);
   }
   if(type==='purple'){
-    if(player.charge<100) return;
-    player.charge=0; purpleFlash=40; shake=10; purpleUnlocked++;
+    const cost = player.form==='final'? 50 : 100;
+    if(player.charge<cost) return;
+    player.charge-=cost; purpleFlash=40; shake=10; purpleUnlocked++;
     bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*2.2, vy:0, r:12, col:'#b060ff', glow:'#f0d0ff', dmg:99, type:'purple', life:140, pierce:true});
     beep(80,.6,'sawtooth',.09,-40); setTimeout(()=>beep(1200,.4,'sine',.06,-800),80);
     addText(player.x, player.y-14, 'HOLLOW PURPLE!', '#d0a0ff');
     burst(player.x+6, player.y+9, '#b060ff', 30, 5);
   }
+}
+
+function tryAwaken(){
+  if(state!==ST.PLAY || player.form!=='base' || awakenMeter<100) return;
+  player.form='final'; player.formTimer=600; awakenMeter=0; awakenFlash=30; shake=8;
+  player.inv=Math.max(player.inv,90);
+  beep(200,.8,'sawtooth',.08,600); setTimeout(()=>beep(900,.5,'sine',.06,-400),150);
+  addText(player.x, player.y-20, 'SIX EYES AWAKENED', '#7adfff');
+  burst(player.x+6, player.y+10, '#7adfff', 30, 4);
+  enemies.forEach(e=>{
+    e.hp-=2; e.hurt=15;
+    const dir=(e.x+7<player.x+6)? -1 : 1;
+    e.vx=Math.abs(e.vx)*dir;
+    burst(e.x+7, e.y+7, '#7adfff', 6, 3);
+  });
+  enemies=enemies.filter(e=>e.hp>0);
 }
 
 function spawnEnemy(){
@@ -298,12 +405,12 @@ function update(){
   time++;
   if(state!==ST.PLAY){ particles.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.vy+=.1;p.life--;}); particles=particles.filter(p=>p.life>0); return; }
 
-  const spd=1.4, acc=.4;
-  if(keys['arrowleft']||keys['a']){ player.vx=Math.max(player.vx-acc,-spd); player.face=-1; }
-  else if(keys['arrowright']||keys['d']){ player.vx=Math.min(player.vx+acc,spd); player.face=1; }
+  const spd = player.form==='final'? 2.1 : 1.4, acc=.4;
+  if(keys['arrowleft']||keys['a']||touchKeys.left){ player.vx=Math.max(player.vx-acc,-spd); if(!touchKeys.right) player.face=-1; }
+  else if(keys['arrowright']||keys['d']||touchKeys.right){ player.vx=Math.min(player.vx+acc,spd); player.face=1; }
   else player.vx*=.75;
 
-  if((keys['arrowup']||keys['w']) && player.onGround){ player.vy=-4.6; player.onGround=false; beep(300,.1,'sine',.04,200); }
+  if((keys['arrowup']||keys['w']||touchKeys.jump) && player.onGround){ player.vy=-4.6; player.onGround=false; beep(300,.1,'sine',.04,200); }
   player.vy+=.28; if(player.vy>6) player.vy=6;
   player.x+=player.vx; player.y+=player.vy;
   player.x=Math.max(2,Math.min(W-16,player.x));
@@ -312,6 +419,12 @@ function update(){
   player.anim+= player.onGround && Math.abs(player.vx)>.3 ? .2 : 0;
 
   if(comboTimer>0) comboTimer--; else combo=0;
+
+  if(player.form==='final'){
+    player.formTimer--;
+    if(player.formTimer<=0){ player.form='base'; addText(player.x, player.y-16, 'AWAKENING FADED', '#88aacc'); }
+  }
+  if(awakenFlash>0) awakenFlash--;
 
   spawnTimer--;
   if(spawnTimer<=0){ spawnEnemy(); spawnTimer = Math.max(30, 90 - wave*4); if(Math.random()<.25 && wave>2) spawnEnemy(); }
@@ -336,6 +449,9 @@ function update(){
         beep(500+combo*20,.06,'square',.04,-100);
         if(e.hp<=0){
           score += e.elite?5:1;
+          const wasFull = awakenMeter>=100;
+          awakenMeter=Math.min(100, awakenMeter+(e.elite?20:12));
+          if(!wasFull && awakenMeter>=100) addText(player.x, player.y-20, 'AWAKEN READY! (T)', '#7adfff');
           burst(ex,ey,'#ff3355',16,4); burst(ex,ey,'#7a44a8',10,3);
           beep(180,.2,'sawtooth',.06,-100);
           addText(ex,ey-16, e.elite?'+5':'+1', '#ffd0d8');
@@ -387,13 +503,14 @@ function drawBackground(){
 function drawPlayer(){
   if(player.inv>0 && (time>>2)%2===0) return;
   let spr = SPR.idle;
-  if(!player.onGround) spr=SPR.jump;
+  if(player.form==='final') spr=SPR.final;
+  else if(!player.onGround) spr=SPR.jump;
   else if(Math.abs(player.vx)>.3) spr=(player.anim|0)%2? SPR.run : SPR.idle;
   ctx.save();
   ctx.translate(player.x+ (player.face<0? 16:0), player.y);
   if(player.face<0) ctx.scale(-1,1);
-  if(player.charge>=100){
-    ctx.globalAlpha=.5+Math.sin(time*.3)*.3;
+  if(player.form==='final' || player.charge>=100){
+    ctx.globalAlpha=.4+Math.sin(time*.3)*.25;
     ctx.drawImage(spr,-3,-2,spr.width+6,spr.height+4);
     ctx.globalAlpha=1;
   }
@@ -429,6 +546,11 @@ function drawUI(){
     if(i<player.hp){ px(7+i*10,7,3,3,'#ff5a7a'); px(11+i*10,7,2,6,'#ff3355'); px(7+i*10,10,6,3,'#ff3355'); }
   }
   px(6,18,50,6,'#101024'); px(7,19,48*(player.charge/100),4, player.charge>=100? (time%20<10?'#b060ff':'#e0c0ff') : '#5a3a8a');
+  px(6,27,50,5,'#0c1c24'); px(7,28,48*(awakenMeter/100),3, awakenMeter>=100? (time%20<10?'#7adfff':'#d0f4ff') : '#2a7a8a');
+  if(player.form==='final'){
+    const w2=64, x2=(W-w2)/2;
+    px(x2,6,w2,5,'#0c1c24'); px(x2+1,7,Math.max(0,(w2-2)*(player.formTimer/600)),3,'#7adfff');
+  }
   ctx.font='8px monospace';
   ctx.fillStyle='#9fd8ff'; ctx.textAlign='right';
   ctx.fillText('SCORE '+String(score).padStart(4,'0'), W-6, 14);
@@ -452,6 +574,22 @@ function drawCenter(text, sub, col){
   ctx.textAlign='left';
 }
 
+function drawTouchUI(){
+  const j=touchUI.joy;
+  ctx.globalAlpha=.3;
+  ctx.beginPath(); ctx.arc(j.cx,j.cy,j.r,0,7); ctx.lineWidth=2; ctx.strokeStyle='#9fd8ff'; ctx.stroke();
+  touchUI.btns.forEach(b=>{
+    const full = (b.id==='red'||b.id==='purple') && player.charge>=(player.form==='final'?50:100);
+    const god = b.id==='awaken' && awakenMeter>=100;
+    ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,7);
+    ctx.fillStyle=b.col; ctx.globalAlpha = (full||god)? .6+Math.sin(time*.3)*.2 : .3;
+    ctx.fill();
+    ctx.fillStyle='#0a0a12'; ctx.font='7px monospace'; ctx.textAlign='center';
+    ctx.fillText(b.label,b.x,b.y+2);
+  });
+  ctx.globalAlpha=1; ctx.textAlign='left';
+}
+
 function render(){
   ctx.save();
   if(shake>0) ctx.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake);
@@ -464,9 +602,11 @@ function render(){
   texts.forEach(t=>{ ctx.globalAlpha=Math.min(1,t.life/20); ctx.font='8px monospace'; ctx.fillStyle=t.col; ctx.textAlign='center'; ctx.fillText(t.str,t.x,t.y); });
   ctx.globalAlpha=1;
   if(purpleFlash>0){ ctx.globalAlpha=purpleFlash/60; px(0,0,W,H,'#b060ff'); ctx.globalAlpha=1; }
+  if(awakenFlash>0){ ctx.globalAlpha=awakenFlash/45; px(0,0,W,H,'#bdf3ff'); ctx.globalAlpha=1; }
   drawUI();
+  if(showTouch && state===ST.PLAY) drawTouchUI();
   ctx.restore();
-  if(state===ST.MENU) drawCenter('PIXEL GOJO','EXORCISE THE CURSES','#9fd8ff');
+  if(state===ST.MENU) drawCenter('PIXEL GOJO','FILL CYAN BAR - AWAKEN SIX EYES','#9fd8ff');
   if(state===ST.DEAD) drawCenter('YOU DIED','SCORE '+score+'  BEST '+best,'#ff5a7a');
 }
 
