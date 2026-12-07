@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PIXEL GOJO — Curse Exorcist</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    background:#0a0a12; color:#fff; font-family:'Press Start 2P', monospace;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:12px; overflow:hidden;
+  }
+  #wrap {
+    position:relative;
+    image-rendering: pixelated;
+    box-shadow: 0 0 40px rgba(120,80,255,.35), 0 0 120px rgba(0,150,255,.15);
+    border:4px solid #2a2a4a;
+  }
+  canvas { display:block; image-rendering: pixelated; }
+  #hud-tip { font-size:8px; color:#8888aa; letter-spacing:1px; text-align:center; line-height:1.8; }
+  #title { font-size:14px; color:#9fd8ff; text-shadow:2px 2px 0 #16324a, 0 0 12px #4aa0ff; }
+  #title span { color:#ff7ad9; text-shadow:2px 2px 0 #3a1440, 0 0 12px #ff4ad0; }
+</style>
+</head>
+<body>
+  <div id="title">PIXEL <span>GOJO</span> — CURSE EXORCIST</div>
+  <div id="wrap"><canvas id="game" width="320" height="240"></canvas></div>
+  <div id="hud-tip">
+    WASD/ARROWS: MOVE &nbsp; J/SPACE: BLUE BLAST &nbsp; K: RED (3 HITS) &nbsp; L: HOLLOW PURPLE (FULL CHARGE)<br>
+    SURVIVE THE CURSES. COMBO INCREASES YOUR CHARGE.
+  </div>
+
+<script>
+(() => {
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const W = cv.width, H = cv.height;
+const GROUND = H - 40;
+
+/* ---------- palette ---------- */
+const C = {
+  skin:'#f2cfae', skinS:'#d9ae8a',
+  hair:'#f5f7ff', hairS:'#c9d2ee',
+  blind:'#1b1b28', blindHi:'#2c2c44',
+  uni:'#101020', uniHi:'#1c1c34', uniLo:'#08080f',
+  outline:'#05050a'
+};
+
+/* ---------- gojo sprite (16x24), rows of chars ---------- */
+/* . = transparent, O=outline, H=hair, h=hair shade, B=blindfold, b=blindfold hi,
+   S=skin, s=skin shade, U=uniform, u=uni hi, d=uni dark */
+const GOJO_IDLE = [
+"....OOOOOO......",
+"...OHHHHHHO.....",
+"..OHHHHHHHHO....",
+"..OHhHHHHHhHO...",
+"..OhhHHHHHhhO...",
+"..OBBBBBBBBO....",
+"..ObBBBBBBbO....",
+"..OSSSSSSSSO....",
+"..OsSSSSSSsO....",
+"...OOSSSSOO.....",
+"..OOUUUUUUOO....",
+".OUuUUUUUUuUO...",
+".OUuUUUUUUuUO...",
+".OUuUUUUUUuUO...",
+".OUoUUUUUUoUO...",
+".OUoUUUUUUoUO...",
+"..OUUUUUUUUO....",
+"..OUDUUUUUDUO...",
+"..OdU.UU.UdUO...",
+"..OOU.OU.UOUO...",
+"...OU.OU.UOU....",
+"...OdUO.OUdO....",
+"...OOOO.OOOO....",
+"................"
+];
+const GOJO_RUN = [
+"....OOOOOO......",
+"...OHHHHHHO.....",
+"..OHHHHHHHHO....",
+"..OHhHHHHHhHO...",
+"..OhhHHHHHhhO...",
+"..OBBBBBBBBO....",
+"..ObBBBBBBbO....",
+"..OSSSSSSSSO....",
+"..OsSSSSSSsO....",
+"...OOSSSSOO.....",
+"..OOUUUUUUOO....",
+".OUuUUUUUUuUO...",
+".OUuUUUUUUuUO...",
+".OUuUUUUUUuUO...",
+".OUoUUUUUUoUO...",
+".OUoUUUUUUoUO...",
+"..OUUUUUUUUO....",
+"..OUDUUUUUDUO...",
+"..OdUUUUUUdUO...",
+".OOUU.OU.UUOO...",
+"..OUU.OU.UUO....",
+"..OdU.OO.UdO....",
+".OOO...O..OOO...",
+"................"
+];
+const GOJO_JUMP = [
+"....OOOOOO......",
+"...OHHHHHHO.....",
+"..OHHHHHHHHO....",
+"..OHhHHHHHhHO...",
+"..OhhHHHHHhhO...",
+"..OBBBBBBBBO....",
+"..ObBBBBBBbO....",
+"..OSSSSSSSSO....",
+"..OsSSSSSSsO....",
+"...OOSSSSOO.....",
+".OOOUUUUUUOOO...",
+".OUuUUUUUUuUO.OO",
+".OUuUUUUUUuUOOdO",
+".OUoUUUUUUoUOOO.",
+".OUoUUUUUUoUO...",
+"..OUUUUUUUUO....",
+"..OUDUUUUUDUO...",
+"..OdUU.OUUdUO...",
+"...OUU.OUUUO....",
+"...OdU.OUdOO....",
+"...OOO..OOO.....",
+"................",
+"................",
+"................"
+];
+
+function pal(ch){
+  switch(ch){
+    case 'O': return C.outline;
+    case 'H': return C.hair;
+    case 'h': return C.hairS;
+    case 'B': return C.blind;
+    case 'b': return C.blindHi;
+    case 'S': return C.skin;
+    case 's': return C.skinS;
+    case 'U': return C.uni;
+    case 'u': return C.uniHi;
+    case 'd': return C.uniLo;
+    case 'D': return C.uniLo;
+    default: return null;
+  }
+}
+function makeSprite(rows){
+  const c = document.createElement('canvas');
+  c.width = rows[0].length; c.height = rows.length;
+  const g = c.getContext('2d');
+  rows.forEach((row,y)=>{ [...row].forEach((ch,x)=>{ const col = pal(ch); if(col){ g.fillStyle=col; g.fillRect(x,y,1,1);} }); });
+  return c;
+}
+const SPR = {
+  idle: makeSprite(GOJO_IDLE),
+  run:  makeSprite(GOJO_RUN),
+  jump: makeSprite(GOJO_JUMP)
+};
+
+/* ---------- curse sprite (14x14 blob) ---------- */
+const CURSE = [
+"....OOOOOO....",
+"..OOGGGGGGOO..",
+".OGGgGGGGgGGO.",
+".OGGKKGGKKGGO.",
+"OGGKKKGGKKKGGO",
+"OGGWKKKKKKWGGO",
+"OGGGGGGGGGGGGO",
+"OGGeGGGGGGeGGO",
+".OGGEEGGEEGGO.",
+".OGGEEEEEEGGO.",
+"..OGGGEEGGGO..",
+"...OOGGGGOO...",
+".....OOOO.....",
+".............."
+];
+const CPAL = { O:'#0a0510', G:'#5a2a7a', g:'#7a44a8', K:'#ff3355', W:'#ffd0d8', E:'#b060ff', e:'#d0a0ff' };
+function makeCustom(rows, palFn){
+  const c=document.createElement('canvas'); c.width=rows[0].length; c.height=rows.length;
+  const g=c.getContext('2d');
+  rows.forEach((row,y)=>{ [...row].forEach((ch,x)=>{ const col=palFn(ch); if(col){g.fillStyle=col; g.fillRect(x,y,1,1);} }); });
+  return c;
+}
+const SPR_CURSE = makeCustom(CURSE, ch=>CPAL[ch]||null);
+const SPR_CURSE_ELITE = (()=> {
+  const c=document.createElement('canvas'); c.width=SPR_CURSE.width; c.height=SPR_CURSE.height;
+  const g=c.getContext('2d'); g.drawImage(SPR_CURSE,0,0);
+  g.globalCompositeOperation='source-atop'; g.fillStyle='rgba(255,60,40,.35)'; g.fillRect(0,0,c.width,c.height);
+  return c;
+})();
+
+/* ---------- audio (tiny bleeps) ---------- */
+let AC=null;
+function beep(freq, dur, type='square', vol=0.06, slide=0){
+  try{
+    if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.value=freq;
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,freq+slide), AC.currentTime+dur);
+    g.gain.setValueAtTime(vol, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+
+/* ---------- game state ---------- */
+const ST = { MENU:0, PLAY:1, DEAD:2 };
+let state = ST.MENU;
+let score=0, best=Number(localStorage.getItem('gojoBest')||0), combo=0, comboTimer=0;
+let wave=1, spawnTimer=90, shake=0, time=0;
+let purpleFlash=0, purpleUnlocked=0;
+
+const keys = {};
+addEventListener('keydown', e=>{
+  keys[e.key.toLowerCase()]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if(state===ST.MENU && (e.key===' '||e.key==='Enter')) start();
+  if(state===ST.DEAD && (e.key===' '||e.key==='Enter')) start();
+  if(e.key.toLowerCase()==='j') fire('blue');
+  if(e.key.toLowerCase()==='k') fire('red');
+  if(e.key.toLowerCase()==='l') fire('purple');
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()]=false; });
+cv.addEventListener('pointerdown', ()=>{ if(state!==ST.PLAY) start(); });
+
+const player = { x:60, y:GROUND-24, vx:0, vy:0, w:12, h:22, onGround:true, face:1, hp:5, maxHp:5, inv:0, anim:0, charge:0 };
+let bullets=[], enemies=[], particles=[], texts=[];
+
+function start(){
+  state=ST.PLAY; score=0; combo=0; wave=1; spawnTimer=60;
+  player.x=60; player.y=GROUND-24; player.vx=0; player.vy=0; player.hp=player.maxHp; player.inv=0; player.charge=0;
+  bullets=[]; enemies=[]; particles=[]; texts=[];
+  beep(440,.1,'square',.05,220); setTimeout(()=>beep(660,.15,'square',.05,220),100);
+}
+
+function addText(x,y,str,col){ texts.push({x,y,str,col,life:50}); }
+function burst(x,y,col,n=10,spd=3){
+  for(let i=0;i<n;i++){
+    const a=Math.random()*Math.PI*2, s=Math.random()*spd+.5;
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-1,col,life:20+Math.random()*20,size:1+Math.random()*2});
+  }
+}
+
+function fire(type){
+  if(state!==ST.PLAY) return;
+  if(type==='blue'){
+    bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*4.5, vy:0, r:4, col:'#4aa0ff', glow:'#bfe0ff', dmg:1, type:'blue', life:80});
+    beep(600,.12,'sine',.06,-300); burst(player.x+6+player.face*12, player.y+9, '#4aa0ff', 6, 2);
+  }
+  if(type==='red'){
+    if(player.charge<100) return;
+    player.charge=0;
+    bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*3.2, vy:0, r:6, col:'#ff4a6a', glow:'#ffc0cc', dmg:3, type:'red', life:90, pierce:true});
+    beep(200,.25,'sawtooth',.07,-100); shake=6; burst(player.x+6+player.face*12, player.y+9, '#ff4a6a', 14, 3);
+  }
+  if(type==='purple'){
+    if(player.charge<100) return;
+    player.charge=0; purpleFlash=40; shake=10; purpleUnlocked++;
+    bullets.push({x:player.x+6+player.face*10, y:player.y+9, vx:player.face*2.2, vy:0, r:12, col:'#b060ff', glow:'#f0d0ff', dmg:99, type:'purple', life:140, pierce:true});
+    beep(80,.6,'sawtooth',.09,-40); setTimeout(()=>beep(1200,.4,'sine',.06,-800),80);
+    addText(player.x, player.y-14, 'HOLLOW PURPLE!', '#d0a0ff');
+    burst(player.x+6, player.y+9, '#b060ff', 30, 5);
+  }
+}
+
+function spawnEnemy(){
+  const elite = Math.random() < Math.min(.35, wave*0.04);
+  const hp = elite ? 3+Math.floor(wave/4) : 1+Math.floor(wave/6);
+  const spd = (Math.random()*.6+.5) + wave*0.06;
+  const fromLeft = Math.random()<.5;
+  enemies.push({
+    x: fromLeft? -20 : W+20,
+    y: GROUND-14 + Math.random()*4,
+    vx: (fromLeft?1:-1)*Math.min(spd,2.2),
+    hp, maxHp:hp, elite, anim:Math.random()*100, hurt:0, w:14, h:13
+  });
+}
+
+function hurtPlayer(){
+  if(player.inv>0) return;
+  player.hp--; player.inv=70; combo=0; shake=5;
+  beep(150,.2,'square',.08,-80);
+  burst(player.x+6, player.y+10, '#ff3355', 12, 3);
+  if(player.hp<=0){
+    state=ST.DEAD;
+    if(score>best){ best=score; localStorage.setItem('gojoBest', best); }
+    beep(220,.5,'sawtooth',.07,-160);
+  }
+}
+
+/* ---------- update ---------- */
+function update(){
+  time++;
+  if(state!==ST.PLAY){ particles.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.vy+=.1;p.life--;}); particles=particles.filter(p=>p.life>0); return; }
+
+  const spd=1.4, acc=.4;
+  if(keys['arrowleft']||keys['a']){ player.vx=Math.max(player.vx-acc,-spd); player.face=-1; }
+  else if(keys['arrowright']||keys['d']){ player.vx=Math.min(player.vx+acc,spd); player.face=1; }
+  else player.vx*=.75;
+
+  if((keys['arrowup']||keys['w']) && player.onGround){ player.vy=-4.6; player.onGround=false; beep(300,.1,'sine',.04,200); }
+  player.vy+=.28; if(player.vy>6) player.vy=6;
+  player.x+=player.vx; player.y+=player.vy;
+  player.x=Math.max(2,Math.min(W-16,player.x));
+  if(player.y>=GROUND-24){ player.y=GROUND-24; player.vy=0; player.onGround=true; }
+  if(player.inv>0) player.inv--;
+  player.anim+= player.onGround && Math.abs(player.vx)>.3 ? .2 : 0;
+
+  if(comboTimer>0) comboTimer--; else combo=0;
+
+  spawnTimer--;
+  if(spawnTimer<=0){ spawnEnemy(); spawnTimer = Math.max(30, 90 - wave*4); if(Math.random()<.25 && wave>2) spawnEnemy(); }
+  if(time%600===0) wave++;
+
+  bullets.forEach(b=>{
+    b.x+=b.vx; b.y+=b.vy; b.life--;
+    if(b.type==='purple'){ b.r = Math.min(16, b.r+.15); if(time%3===0) burst(b.x,b.y,'#b060ff',2,2); }
+    if(time%4===0 && b.type!=='purple') burst(b.x,b.y,b.col,1,1);
+    enemies.forEach(e=>{
+      if(e.hp<=0) return;
+      const ex=e.x+7, ey=e.y+7;
+      if(Math.abs(ex-b.x)<b.r+7 && Math.abs(ey-(b.y))<b.r+8){
+        if(b.hit && b.hit.has(e)) return;
+        if(!b.hit) b.hit=new Set();
+        b.hit.add(e);
+        e.hp-=b.dmg; e.hurt=10;
+        combo++; comboTimer=120;
+        player.charge=Math.min(100, player.charge + (b.type==='purple'?0:6));
+        burst(ex,ey,b.col,8,3);
+        addText(ex,ey-10, b.type==='purple'?' ':'+1', b.col);
+        beep(500+combo*20,.06,'square',.04,-100);
+        if(e.hp<=0){
+          score += e.elite?5:1;
+          burst(ex,ey,'#ff3355',16,4); burst(ex,ey,'#7a44a8',10,3);
+          beep(180,.2,'sawtooth',.06,-100);
+          addText(ex,ey-16, e.elite?'+5':'+1', '#ffd0d8');
+          if(b.type!=='purple' && !b.pierce) b.life=0;
+        } else if(b.type!=='purple' && !b.pierce) b.life=0;
+      }
+    });
+  });
+  bullets=bullets.filter(b=>b.life>0 && b.x>-30 && b.x<W+30);
+
+  enemies.forEach(e=>{
+    e.x+=e.vx; e.anim+=.15; if(e.hurt>0) e.hurt--;
+    const dx=(player.x+6)-(e.x+7);
+    if(Math.abs(dx)<10 && Math.abs((player.y+11)-(e.y+7))<14) hurtPlayer();
+  });
+  enemies=enemies.filter(e=>e.hp>0 && e.x>-40 && e.x<W+40);
+
+  particles.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.vy+=.1;p.life--;});
+  particles=particles.filter(p=>p.life>0);
+  texts.forEach(t=>{t.y-=.5;t.life--;});
+  texts=texts.filter(t=>t.life>0);
+  if(shake>0) shake-=.5;
+  if(purpleFlash>0) purpleFlash--;
+}
+
+/* ---------- render ---------- */
+function px(x,y,w,h,col){ ctx.fillStyle=col; ctx.fillRect(x|0,y|0,w,h); }
+
+function drawBackground(){
+  px(0,0,W,H,'#0a0a16');
+  for(let i=0;i<40;i++){
+    const sx=(i*83)%W, sy=(i*47)%(GROUND-30);
+    const tw = Math.sin(time*.05+i)*.5+.5;
+    ctx.globalAlpha = .3+tw*.5;
+    px(sx,sy,1,1,'#ccccff');
+  }
+  ctx.globalAlpha=1;
+  px(0,GROUND-60,W,60,'#12122a');
+  const b1=GROUND-70, b2=GROUND-95;
+  px(30,b1-30,34,30,'#181838'); px(40,b1-44,14,14,'#181838');
+  px(210,b2-16,40,46,'#181838'); px(222,b2-30,12,14,'#181838');
+  px(120,b1-18,26,18,'#181838');
+  px(0,GROUND,W,40,'#1c1c3a');
+  px(0,GROUND,W,2,'#3a3a6a');
+  for(let x=0;x<W;x+=16) px(x,GROUND+8,8,2,'#2a2a52');
+  px(0,H-2,W,2,'#08080f');
+}
+
+function drawPlayer(){
+  if(player.inv>0 && (time>>2)%2===0) return;
+  let spr = SPR.idle;
+  if(!player.onGround) spr=SPR.jump;
+  else if(Math.abs(player.vx)>.3) spr=(player.anim|0)%2? SPR.run : SPR.idle;
+  ctx.save();
+  ctx.translate(player.x+ (player.face<0? 16:0), player.y);
+  if(player.face<0) ctx.scale(-1,1);
+  if(player.charge>=100){
+    ctx.globalAlpha=.5+Math.sin(time*.3)*.3;
+    ctx.drawImage(spr,-3,-2,spr.width+6,spr.height+4);
+    ctx.globalAlpha=1;
+  }
+  ctx.drawImage(spr,0,0);
+  ctx.restore();
+}
+
+function drawEnemy(e){
+  const spr = e.elite? SPR_CURSE_ELITE : SPR_CURSE;
+  const wob = Math.sin(e.anim)*1.5;
+  ctx.save();
+  ctx.translate(e.x, e.y+wob);
+  if(e.vx<0){ ctx.scale(-1,1); ctx.translate(-spr.width,0); }
+  ctx.drawImage(spr,0,0);
+  ctx.restore();
+  if(e.hurt>0){ ctx.globalAlpha=.6; px(e.x,e.y+wob,spr.width,spr.height,'#ffffff'); ctx.globalAlpha=1; }
+  if(e.maxHp>1){
+    const w=14, hpw=Math.max(0,(e.hp/e.maxHp)*w);
+    px(e.x,wob+e.y-4,w,2,'#300'); px(e.x,e.y+wob-4,hpw,2,'#ff3355');
+  }
+}
+
+function drawBullet(b){
+  const r=b.r;
+  ctx.globalAlpha=.35; px(b.x-r-2,b.y-r-2,r*2+4,r*2+4,b.col); 
+  ctx.globalAlpha=.7;  px(b.x-r+1,b.y-r+1,r*2-2,r*2-2,b.glow);
+  ctx.globalAlpha=1;   px(b.x-r/2,b.y-r/2,r,r,b.col);
+}
+
+function drawUI(){
+  for(let i=0;i<player.maxHp;i++){
+    px(6+i*10,6,8,8,'#30101c');
+    if(i<player.hp){ px(7+i*10,7,3,3,'#ff5a7a'); px(11+i*10,7,2,6,'#ff3355'); px(7+i*10,10,6,3,'#ff3355'); }
+  }
+  px(6,18,50,6,'#101024'); px(7,19,48*(player.charge/100),4, player.charge>=100? (time%20<10?'#b060ff':'#e0c0ff') : '#5a3a8a');
+  ctx.font='8px monospace';
+  ctx.fillStyle='#9fd8ff'; ctx.textAlign='right';
+  ctx.fillText('SCORE '+String(score).padStart(4,'0'), W-6, 14);
+  ctx.fillStyle='#8888aa'; ctx.fillText('WAVE '+wave, W-6, 26);
+  if(combo>1){
+    ctx.textAlign='center'; ctx.fillStyle= combo>10?'#ffb84a':'#ffd0d8';
+    ctx.font='10px monospace';
+    ctx.fillText(combo+' COMBO!', player.x+6, player.y-18);
+  }
+  ctx.textAlign='left';
+}
+
+function drawCenter(text, sub, col){
+  ctx.textAlign='center';
+  ctx.font='16px monospace'; ctx.fillStyle=col;
+  ctx.fillText(text, W/2, H/2-18);
+  ctx.font='8px monospace'; ctx.fillStyle='#ccccdd';
+  ctx.fillText(sub, W/2, H/2+2);
+  ctx.fillStyle= time%60<40 ? '#9fd8ff':'#446';
+  ctx.fillText('PRESS SPACE / TAP TO START', W/2, H/2+22);
+  ctx.textAlign='left';
+}
+
+function render(){
+  ctx.save();
+  if(shake>0) ctx.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake);
+  drawBackground();
+  enemies.forEach(drawEnemy);
+  bullets.forEach(drawBullet);
+  drawPlayer();
+  particles.forEach(p=>{ ctx.globalAlpha=Math.min(1,p.life/20); px(p.x,p.y,p.size,p.size,p.col); });
+  ctx.globalAlpha=1;
+  texts.forEach(t=>{ ctx.globalAlpha=Math.min(1,t.life/20); ctx.font='8px monospace'; ctx.fillStyle=t.col; ctx.textAlign='center'; ctx.fillText(t.str,t.x,t.y); });
+  ctx.globalAlpha=1;
+  if(purpleFlash>0){ ctx.globalAlpha=purpleFlash/60; px(0,0,W,H,'#b060ff'); ctx.globalAlpha=1; }
+  drawUI();
+  ctx.restore();
+  if(state===ST.MENU) drawCenter('PIXEL GOJO','EXORCISE THE CURSES','#9fd8ff');
+  if(state===ST.DEAD) drawCenter('YOU DIED','SCORE '+score+'  BEST '+best,'#ff5a7a');
+}
+
+function loop(){ update(); render(); requestAnimationFrame(loop); }
+loop();
+})();
+</script>
+</body>
+</html>
